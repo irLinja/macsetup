@@ -46,6 +46,18 @@ NIX_DAEMON_POLL_SECONDS=1
 # are the untracked ones, and those it never warns about.
 NIX_FLAGS=(--option warn-dirty false)
 
+# How many Homebrew/brew releases newer than the brew-src pin bump_brew_src
+# fetches and checks, newest first, before it gives up. The newest one nearly
+# always works; the others only matter while a release changes bin/brew's tail
+# before nix-homebrew does.
+BREW_BUMP_CANDIDATES=6
+
+# Set when cmd_update bumped brew-src ("7.0.12 -> 7.0.18"), so the closing
+# lines can say flake.nix changed too. PREFLIGHT_OUTPUT_DIR is where a failed
+# Homebrew check left brew's own output, when it was asked to stay quiet.
+BREW_SRC_BUMPED=""
+PREFLIGHT_OUTPUT_DIR=""
+
 # ---------------------------------------------------------------------------
 # Output helpers
 # ---------------------------------------------------------------------------
@@ -182,15 +194,58 @@ brew_dsl_errors() {
     "$@" 2>/dev/null | awk '!seen[$0]++' || true
 }
 
-# brew_skew_advice DSL_ERRORS RERUN -- say why brew_dsl_errors output means
-# the pinned Homebrew is older than the taps it reads, and how to fix it;
-# RERUN is the command to run afterwards. Warnings, on stderr.
-brew_skew_advice() {
+# brew_skew_cause DSL_ERRORS -- say why brew_dsl_errors output means the
+# pinned Homebrew is older than the taps it reads. A warning, on stderr.
+brew_skew_cause() {
   local pin
   pin="$(brew_src_pin)"
   warn "Cause: ${pin:-the pinned Homebrew} (brew-src in flake.nix) is older than the taps it reads:"
   printf '%s\n' "$1" | sed 's/^/    /' >&2
-  warn "Fix: pin brew-src to the latest Homebrew/brew release, then run: $2"
+}
+
+# brew_skew_fix RERUN -- how to fix it by hand; RERUN is the command to run
+# afterwards. A warning, on stderr.
+brew_skew_fix() {
+  warn "Fix: pin brew-src to the latest Homebrew/brew release, then run: $1"
+}
+
+# brew_skew_advice DSL_ERRORS RERUN -- cause and fix together.
+brew_skew_advice() {
+  brew_skew_cause "$1"
+  brew_skew_fix "$2"
+}
+
+# tags_newer_than VERSION -- from stdin's release tags (X.Y.Z; anything else is
+# dropped), the ones after VERSION, newest first.
+tags_newer_than() {
+  awk -F. -v cur="$1" '
+    BEGIN { split(cur, c, ".") }
+    /^[0-9]+\.[0-9]+\.[0-9]+$/ {
+      if ($1 + 0 != c[1] + 0)      newer = ($1 + 0 > c[1] + 0)
+      else if ($2 + 0 != c[2] + 0) newer = ($2 + 0 > c[2] + 0)
+      else                         newer = ($3 + 0 > c[3] + 0)
+      if (newer) print
+    }
+  ' | sort -t. -k1,1nr -k2,2nr -k3,3nr
+}
+
+# set_brew_src_tag FILE TAG -- point the brew-src input in flake.nix (FILE) at
+# release TAG. Only the `url = "github:Homebrew/brew/..."` line is touched: the
+# comment above it names old releases too. Fails, changing nothing, unless TAG
+# is X.Y.Z and FILE has exactly one such line.
+set_brew_src_tag() {
+  local re='^([[:space:]]*url = "github:Homebrew/brew/)[^"]*(";[[:space:]]*)$' n new
+  [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  n="$(grep -c -E "$re" "$1" 2>/dev/null || true)"
+  [ "$n" = 1 ] || return 1
+  new="$(mktemp)"
+  if sed -E "s|$re|\\1$2\\2|" "$1" >"$new"; then
+    cat "$new" >"$1"   # in place: same file, same mode
+    rm -f "$new"
+  else
+    rm -f "$new"
+    return 1
+  fi
 }
 
 # brewfile_names BREWFILE KIND -- the names BREWFILE declares as KIND (brew |
@@ -198,6 +253,14 @@ brew_skew_advice() {
 # @version included). Options, comments, taps and App Store apps are not names.
 brewfile_names() {
   sed -n "s/^$2 \"\\([^\"]*\\)\".*/\\1/p" "$1" 2>/dev/null || true
+}
+
+# unavailable_package LOG -- the one package brew's error in LOG says the taps
+# do not have: `No available formula with the name "azure-cli"` (dropped, or
+# migrated to a cask), `Cask 'x' is unavailable`. Nothing for any other error.
+unavailable_package() {
+  sed -n -e 's/^Error: No available formula with the name "\([^"]*\)".*/\1/p' \
+         -e "s/^Error: Cask '\\([^']*\\)' is unavailable.*/\\1/p" "$1" 2>/dev/null | head -n1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -233,15 +296,21 @@ stage_user_nix() {
 # dozen github: inputs do not exhaust the 60/hour anonymous API limit after a
 # couple of retries.
 flake_update() {
+  github_authed nix flake update "${NIX_FLAGS[@]}" "$@"
+}
+
+# github_authed CMD... -- run CMD (a nix command) with gh's token as Nix's
+# GitHub access token, when gh is logged in.
+github_authed() {
   local token=""
   if command -v gh >/dev/null 2>&1; then
     token="$(gh auth token 2>/dev/null || true)"
   fi
   if [ -n "$token" ]; then
     NIX_CONFIG="access-tokens = github.com=$token
-${NIX_CONFIG:-}" nix flake update "${NIX_FLAGS[@]}" "$@"
+${NIX_CONFIG:-}" "$@"
   else
-    nix flake update "${NIX_FLAGS[@]}" "$@"
+    "$@"
   fi
 }
 
@@ -250,6 +319,24 @@ ${NIX_CONFIG:-}" nix flake update "${NIX_FLAGS[@]}" "$@"
 brew_src_pin() {
   jq -r '.nodes."brew-src".original | select(. != null) | "\(.owner)/\(.repo)/\(.ref // .rev)"' \
     "${1:-$REPO_ROOT/flake.lock}" 2>/dev/null || true
+}
+
+# brew_src_tag [LOCK] -- the release tag (X.Y.Z) brew-src is pinned to in
+# flake.lock (or LOCK); nothing when it is pinned to anything else.
+brew_src_tag() {
+  jq -r '.nodes."brew-src".original.ref // empty | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' \
+    "${1:-$REPO_ROOT/flake.lock}" 2>/dev/null || true
+}
+
+# brew_release_tags -- the release tags (X.Y.Z) of Homebrew/brew, one per
+# line, in no particular order. `git ls-remote` instead of the GitHub API: no
+# rate limit, no token. The user's git config is left out of it: here it
+# rewrites https://github.com/ to ssh, and a public read must not ask the SSH
+# agent for anything.
+brew_release_tags() {
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+    git ls-remote --tags --refs https://github.com/Homebrew/brew 2>/dev/null \
+    | sed -n 's|^.*refs/tags/\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' || true
 }
 
 # locked_input_path NAME -- the store path of github input NAME at the
@@ -265,11 +352,17 @@ locked_input_path() {
 }
 
 # restore_lock WORKDIR -- put the pre-update flake.lock back, keeping the
-# rejected one next to it for bisecting.
+# rejected one next to it for bisecting. flake.nix goes back too when the
+# update changed it (bump_brew_src): the pin there and the lock are a pair.
 restore_lock() {
   cp "$REPO_ROOT/flake.lock" "$1/flake.lock.after"
   cp "$1/flake.lock.before" "$REPO_ROOT/flake.lock"
   warn "flake.lock restored to the previous pins; the rejected lock is at $1/flake.lock.after"
+  if [ -f "$1/flake.nix.before" ] && ! cmp -s "$1/flake.nix.before" "$REPO_ROOT/flake.nix"; then
+    cp "$REPO_ROOT/flake.nix" "$1/flake.nix.after"
+    cp "$1/flake.nix.before" "$REPO_ROOT/flake.nix"
+    warn "flake.nix restored too (the brew-src bump is undone); the rejected one is at $1/flake.nix.after"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -412,6 +505,61 @@ check_brew_src_pin() {
   info "brew-src $ours matches the bin/brew tail nix-homebrew vendors (from $theirs)."
 }
 
+# newer_brew_release CURRENT -- the newest Homebrew/brew release after CURRENT
+# whose bin/brew tail nix-homebrew can vendor (the check_brew_src_pin rule),
+# looking at no more than BREW_BUMP_CANDIDATES of them, newest first. Nothing
+# when there is none, or when Homebrew's tags or nix-homebrew cannot be fetched.
+# Reads nix-homebrew from flake.lock, so call it after the inputs are updated.
+newer_brew_release() {
+  local nix_homebrew tag path tries=0
+  nix_homebrew="$(locked_input_path nix-homebrew)"
+  [ -n "$nix_homebrew" ] && [ -f "$nix_homebrew/modules/brew.tail.sh" ] || return 1
+  for tag in $(brew_release_tags | tags_newer_than "$1"); do
+    tries=$((tries + 1))
+    [ "$tries" -le "$BREW_BUMP_CANDIDATES" ] || break
+    path="$(github_authed nix flake prefetch --json "github:Homebrew/brew/$tag" 2>/dev/null \
+      | jq -r '.storePath // empty' 2>/dev/null || true)"
+    [ -n "$path" ] && [ -f "$path/bin/brew" ] || continue
+    if brew_tail_matches "$path/bin/brew" "$nix_homebrew/modules/brew.tail.sh"; then
+      echo "$tag"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# bump_brew_src WORKDIR -- the taps outran the pinned Homebrew (the fifth time
+# on 2026-12-02: `manifest_sha256`), and the fix has always been the same one,
+# so make it: pin brew-src in flake.nix to the newest release that nix-homebrew
+# can vendor, and relock that input only. Sets BREW_SRC_BUMPED. On failure it
+# says why and returns 1; flake.nix and flake.lock may then be half changed,
+# so the caller restores both (restore_lock). WORKDIR gets the relock log.
+bump_brew_src() {
+  local work="$1" current latest
+  current="$(brew_src_tag)"
+  if [ -z "$current" ]; then
+    warn "brew-src is not pinned to a release tag in flake.lock, so macsetup cannot pick a newer one."
+    brew_skew_fix "macsetup update"
+    return 1
+  fi
+  info "Looking for a Homebrew/brew release newer than $current that nix-homebrew can vendor..."
+  if ! latest="$(newer_brew_release "$current")" || [ -z "$latest" ]; then
+    warn "There is no newer Homebrew/brew release to pin: none yet, or the newest ones have a different bin/brew tail than nix-homebrew vendors."
+    warn "Fix: wait for the next Homebrew release or nix-homebrew update, or update the other inputs only: macsetup update nixpkgs home-manager nix-darwin"
+    return 1
+  fi
+  info "Pinning brew-src to Homebrew/brew/$latest in flake.nix (was $current)..."
+  if ! set_brew_src_tag "$REPO_ROOT/flake.nix" "$latest"; then
+    warn "Could not rewrite the brew-src url in flake.nix (it needs exactly one 'url = \"github:Homebrew/brew/...\";' line)."
+    return 1
+  fi
+  if ! run_logged quiet "$work/relock.log" flake_update brew-src || [ "$(brew_src_tag)" != "$latest" ]; then
+    warn "Could not lock brew-src to $latest. Log: $work/relock.log"
+    return 1
+  fi
+  BREW_SRC_BUMPED="$current -> $latest"
+}
+
 # A switch whose activation aborted still advances the system profile, so the
 # running system silently falls behind. Catch that instead of stacking
 # generations on top of a failure nobody noticed.
@@ -502,7 +650,7 @@ scratch_homebrew() {
   chmod +x "$p/bin/brew"
 }
 
-# preflight_homebrew SYSTEM [RERUN] -- before the built SYSTEM is activated,
+# preflight_homebrew SYSTEM [RERUN] [MODE] -- before the built SYSTEM is activated,
 # let the Homebrew it installs read every formula and cask its Brewfile
 # declares. Activation runs `brew bundle` and macsetup then runs `brew
 # upgrade`, and both die at a definition their brew cannot parse. That has
@@ -512,7 +660,10 @@ scratch_homebrew() {
 # prefix (scratch_homebrew), so nothing is installed or changed.
 #
 # Fails only on the errors brew_dsl_errors recognises, the ones whose fix is
-# the brew-src pin; RERUN is the command the advice ends with. Anything else
+# the brew-src pin; RERUN is the command the advice ends with. With MODE "none"
+# the failure names the cause but gives no fix and leaves Homebrew's output in
+# PREFLIGHT_OUTPUT_DIR for the caller to report or remove: cmd_update fixes the
+# pin itself (bump_brew_src) and checks again. Anything else
 # (a package the taps lost, brew itself failing) only warns: restoring the
 # lock would not fix it, and refusing to update over it would block every
 # update. Skips, with a warning, when the system's setup-homebrew cannot be
@@ -524,9 +675,9 @@ scratch_homebrew() {
 # activation. brew 7 deprecates the variable; it is only set for this
 # read-only scratch prefix, never for real brew runs.
 preflight_homebrew() {
-  local system="$1" rerun="${2:-macsetup update}"
-  local brewfile parts code taps wrapper dir kind label names n dsl
-  local counts="" failed=false
+  local system="$1" rerun="${2:-macsetup update}" mode="${3:-advise}"
+  local brewfile parts code taps wrapper dir kind label names n dsl missing rest a tries
+  local counts="" failed=false skipped=""
   local args=()
   brewfile="$(activated_brewfile "$system")"
   [ -n "$brewfile" ] || return 0
@@ -550,25 +701,54 @@ preflight_homebrew() {
       *)         label=casks ;;
     esac
     counts="${counts:+$counts, }${#args[@]} $label"
-    if ! (
-      export HOMEBREW_TEMP="$dir/tmp" HOMEBREW_CACHE="$dir/cache" HOMEBREW_LOGS="$dir/logs"
-      export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-      HOMEBREW_BIN="$dir/prefix/bin/brew" brew_noninteractive info --json=v2 "--$kind" "${args[@]}"
-    ) >"$dir/$kind.json" 2>"$dir/$kind.err"; then
-      failed=true
-    fi
+    # brew stops at the first package it cannot load, so one answer is not the
+    # whole story. A package the taps no longer have (azure-cli and tflint on
+    # 2026-12-02) is no reason to stop looking: set it aside and read the rest,
+    # so a definition the brew cannot parse after it still shows up. Anything
+    # else ends the pass.
+    tries=0
+    while [ "${#args[@]}" -gt 0 ]; do
+      if (
+        export HOMEBREW_TEMP="$dir/tmp" HOMEBREW_CACHE="$dir/cache" HOMEBREW_LOGS="$dir/logs"
+        export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+        HOMEBREW_BIN="$dir/prefix/bin/brew" brew_noninteractive info --json=v2 "--$kind" "${args[@]}"
+      ) >"$dir/$kind.json" 2>"$dir/$kind.err"; then
+        break
+      fi
+      missing="$(unavailable_package "$dir/$kind.err")"
+      rest=()
+      for a in "${args[@]}"; do
+        if [ "$a" != "$missing" ]; then rest+=("$a"); fi
+      done
+      tries=$((tries + 1))
+      if [ -z "$missing" ] || [ "${#rest[@]}" -eq "${#args[@]}" ] || [ "$tries" -gt 20 ]; then
+        failed=true
+        break
+      fi
+      skipped="${skipped:+$skipped, }$missing"
+      args=(${rest[@]+"${rest[@]}"})
+    done
   done
 
   if [ "$failed" = false ]; then
-    info "Homebrew: the new brew reads all of the Brewfile's packages ($counts)."
+    if [ -n "$skipped" ]; then
+      info "Homebrew: the new brew reads the Brewfile's packages ($counts), except those the taps no longer have: $skipped."
+    else
+      info "Homebrew: the new brew reads all of the Brewfile's packages ($counts)."
+    fi
     rm -rf "$dir"
     return 0
   fi
   dsl="$(brew_dsl_errors "$dir/formula.err" "$dir/cask.err" | head -n 3)"
   if [ -n "$dsl" ]; then
     warn "The Homebrew this configuration installs cannot read the Brewfile's packages; activating it would fail on them."
-    brew_skew_advice "$dsl" "$rerun"
-    warn "Homebrew's output is kept in $dir"
+    if [ "$mode" = none ]; then
+      brew_skew_cause "$dsl"
+      PREFLIGHT_OUTPUT_DIR="$dir"
+    else
+      brew_skew_advice "$dsl" "$rerun"
+      warn "Homebrew's output is kept in $dir"
+    fi
     return 1
   fi
   warn "macsetup could not finish the Homebrew check (not an error that restoring the lock would fix, so carrying on):"
@@ -775,6 +955,13 @@ finish_switch() {
   homebrew_upgrade
 }
 
+# brew_bump_note -- after an update that bumped brew-src, say that flake.nix
+# changed too: the lock updates get committed, and this one is half in flake.nix.
+brew_bump_note() {
+  [ -n "$BREW_SRC_BUMPED" ] || return 0
+  info "flake.nix pins brew-src to Homebrew/brew/${BREW_SRC_BUMPED##* } now (was ${BREW_SRC_BUMPED%% *}); commit flake.nix together with flake.lock."
+}
+
 # finished WHAT -- the closing line of rebuild and update: plain success, or
 # what Homebrew left undone, so a partial upgrade does not read as a clean one.
 finished() {
@@ -806,7 +993,11 @@ Commands:
                 Homebrew packages. If the new inputs fail to evaluate or
                 build, or the new Homebrew cannot read the new taps (checked
                 before activating), flake.lock is restored and the system is
-                left untouched.
+                left untouched. When the taps are newer than the pinned
+                Homebrew (brew-src in flake.nix), update first pins the newest
+                Homebrew release nix-homebrew can vendor, rebuilds and checks
+                again; flake.nix is then changed too (commit it with
+                flake.lock), and both go back if that does not help.
                   [input...]             update only these inputs
                   --build-only           update + build, do not switch
                   --allow-heavy-builds   allow multi-hour toolchain builds
@@ -906,6 +1097,8 @@ cmd_update() {
 
   work="$(mktemp -d -t macsetup-update)"
   cp flake.lock "$work/flake.lock.before"
+  cp flake.nix "$work/flake.nix.before"
+  BREW_SRC_BUMPED=""
 
   info "Updating flake inputs${inputs[*]+ (${inputs[*]})}..."
   flake_update ${inputs[@]+"${inputs[@]}"} \
@@ -939,14 +1132,35 @@ cmd_update() {
 
   # Building proves Nix can evaluate the new inputs, not that the new Homebrew
   # can read the new taps. Find that out now, not in the middle of activation.
-  if ! preflight_homebrew "$work/system" "macsetup update"; then
-    restore_lock "$work"
-    error "The updated taps are too new for the pinned Homebrew; nothing was changed on this Mac. Logs: $work"
+  if ! preflight_homebrew "$work/system" "macsetup update" none; then
+    # The taps are newer than the pinned Homebrew. The fix is always the same
+    # (a newer brew-src), so make it, once, and prove it: the system has to
+    # build with the new Homebrew and that brew has to read every package.
+    # Anything short of that puts flake.nix and flake.lock back.
+    if ! bump_brew_src "$work"; then
+      warn "Homebrew's output is kept in $PREFLIGHT_OUTPUT_DIR"
+      restore_lock "$work"
+      error "The updated taps are too new for the pinned Homebrew; nothing was changed on this Mac. Logs: $work"
+    fi
+    rm -rf "$PREFLIGHT_OUTPUT_DIR"
+    info "Building the new system configuration again, with Homebrew/brew/${BREW_SRC_BUMPED##* }..."
+    if ! run_logged tty "$work/build-bumped.log" nix build --out-link "$work/system" "${NIX_FLAGS[@]}" ".#darwinConfigurations.$cfg.system"; then
+      restore_lock "$work"
+      error "The updated inputs do not build with Homebrew/brew/${BREW_SRC_BUMPED##* }; nothing was changed on this Mac. Full log: $work/build-bumped.log"
+    fi
+    if ! preflight_homebrew "$work/system" "macsetup update" none; then
+      warn "Homebrew/brew/${BREW_SRC_BUMPED##* }, the newest release nix-homebrew can vendor, cannot read them either."
+      warn "Homebrew's output is kept in $PREFLIGHT_OUTPUT_DIR"
+      restore_lock "$work"
+      error "The updated taps are too new even for Homebrew/brew/${BREW_SRC_BUMPED##* }; nothing was changed on this Mac. Logs: $work"
+    fi
+    info "brew-src is now Homebrew/brew/${BREW_SRC_BUMPED##* } (was ${BREW_SRC_BUMPED%% *}); flake.nix and flake.lock both changed."
   fi
 
   if [ "$build_only" = true ]; then
     rm -rf "$work"
     info "Build succeeded. flake.lock now holds the new pins; run 'macsetup rebuild' to activate them."
+    brew_bump_note
     return 0
   fi
 
@@ -955,10 +1169,11 @@ cmd_update() {
     error "Activation failed after a successful build, so this is an activation-time problem (usually Homebrew).
 Full log:        $work/switch.log
 Retry with:      macsetup rebuild
-Or go back with: cp $work/flake.lock.before flake.lock && macsetup rebuild"
+Or go back with: cp $work/flake.lock.before flake.lock && ${BREW_SRC_BUMPED:+cp $work/flake.nix.before flake.nix && }macsetup rebuild"
   fi
   finish_switch
   rm -rf "$work"
+  brew_bump_note
   finished Update
 }
 

@@ -197,6 +197,83 @@ assert_eq "a log with only a failed download: none" "" \
   "$(grep 'Download failed' "$tmp/brew-upgrade.log" > "$tmp/download.log"; brew_dsl_errors "$tmp/download.log")"
 
 # ---------------------------------------------------------------------------
+echo "unavailable_package"
+# ---------------------------------------------------------------------------
+# shellcheck disable=SC2016  # the backticks are brew's own text
+printf '%s\n' 'Warning: Calling HOMEBREW_NO_REQUIRE_TAP_TRUST is deprecated! Use `brew trust`.' \
+  'Error: No available formula with the name "azure-cli". Did you mean azure-dev or vue-cli?' > "$tmp/unavail-formula.err"
+printf '%s\n' "Error: Cask 'ledger-wallet' is unavailable: No Cask with this name exists." > "$tmp/unavail-cask.err"
+printf '%s\n' "Error: homebrew/core/ansible: undefined method 'manifest_sha256' for an instance of BottleSpecification" > "$tmp/unavail-dsl.err"
+assert_eq "a formula the taps do not have" "azure-cli" "$(unavailable_package "$tmp/unavail-formula.err")"
+assert_eq "a cask the taps do not have" "ledger-wallet" "$(unavailable_package "$tmp/unavail-cask.err")"
+assert_eq "a definition brew cannot parse is not one" "" "$(unavailable_package "$tmp/unavail-dsl.err")"
+assert_eq "no such log: nothing" "" "$(unavailable_package "$tmp/no-such.err")"
+
+# ---------------------------------------------------------------------------
+echo "tags_newer_than / brew_src_tag / set_brew_src_tag"
+# ---------------------------------------------------------------------------
+assert_eq "tags after the pin, newest first, numerically (7.0.100 is after 7.0.18); the pin itself, older ones and non-releases are dropped" \
+  $'8.0.0\n7.1.0\n7.0.100\n7.0.18\n7.0.13' \
+  "$(printf '%s\n' 4.5.0 7.0.9 7.0.18 7.0.12 7.0.13 7.1.0 7.0.100 8.0.0 7.0.18-dev 7.0.19rc1 latest | tags_newer_than 7.0.12)"
+assert_eq "nothing newer: nothing" "" "$(printf '%s\n' 7.0.11 7.0.12 | tags_newer_than 7.0.12)"
+assert_eq "no tags at all: nothing" "" "$(printf '' | tags_newer_than 7.0.12)"
+
+cat > "$tmp/tagged.lock" <<'JSON'
+{"nodes":{"brew-src":{"original":{"type":"github","owner":"Homebrew","repo":"brew","ref":"7.0.12"}}}}
+JSON
+cat > "$tmp/revpinned.lock" <<'JSON'
+{"nodes":{"brew-src":{"original":{"type":"github","owner":"Homebrew","repo":"brew","rev":"8f10429b56be28a25032b87463fffc95e556b5bc"}}}}
+JSON
+cat > "$tmp/branchpinned.lock" <<'JSON'
+{"nodes":{"brew-src":{"original":{"type":"github","owner":"Homebrew","repo":"brew","ref":"master"}}}}
+JSON
+assert_eq "the release brew-src is pinned to" "7.0.12" "$(brew_src_tag "$tmp/tagged.lock")"
+assert_eq "pinned to a revision: no tag" "" "$(brew_src_tag "$tmp/revpinned.lock")"
+assert_eq "pinned to a branch: no tag" "" "$(brew_src_tag "$tmp/branchpinned.lock")"
+assert_eq "no brew-src at all: no tag" "" "$(brew_src_tag "$tmp/old.lock")"
+
+# The comment above the url names old releases too; only the url line may change.
+cat > "$tmp/flake-brew.nix" <<'NIX'
+{
+  inputs = {
+    nix-homebrew = {
+      url = "github:zhaofengli/nix-homebrew";
+      inputs.brew-src.follows = "brew-src";
+    };
+
+    # 7.0.10 -> 7.0.12 (see url = "github:Homebrew/brew/7.0.12" below)
+    brew-src = {
+      url = "github:Homebrew/brew/7.0.12";
+      flake = false;
+    };
+  };
+}
+NIX
+cp "$tmp/flake-brew.nix" "$tmp/flake-brew-new.nix"
+assert_true set_brew_src_tag "$tmp/flake-brew-new.nix" 7.0.18
+assert_eq "only the brew-src url line changes" \
+  '<       url = "github:Homebrew/brew/7.0.12";'$'\n''>       url = "github:Homebrew/brew/7.0.18";' \
+  "$(diff "$tmp/flake-brew.nix" "$tmp/flake-brew-new.nix" | grep '^[<>]')"
+assert_false set_brew_src_tag "$tmp/flake-brew-new.nix" 7.0.19-rc1
+assert_false set_brew_src_tag "$tmp/flake-brew-new.nix" 'x|y'
+assert_contains "a tag that is not X.Y.Z changes nothing" 'url = "github:Homebrew/brew/7.0.18";' "$(cat "$tmp/flake-brew-new.nix")"
+echo '{ inputs = { }; }' > "$tmp/flake-none.nix"
+cp "$tmp/flake-none.nix" "$tmp/flake-none-copy.nix"
+assert_false set_brew_src_tag "$tmp/flake-none-copy.nix" 7.0.18
+assert_true cmp "$tmp/flake-none.nix" "$tmp/flake-none-copy.nix"
+{ cat "$tmp/flake-brew.nix"; echo '      url = "github:Homebrew/brew/7.0.9";'; } > "$tmp/flake-two.nix"
+cp "$tmp/flake-two.nix" "$tmp/flake-two-copy.nix"
+assert_false set_brew_src_tag "$tmp/flake-two-copy.nix" 7.0.18
+assert_true cmp "$tmp/flake-two.nix" "$tmp/flake-two-copy.nix"
+# What cmd_update will edit in production: the real flake.nix has exactly one such line.
+cp "$here/../flake.nix" "$tmp/flake-real.nix"
+real_tag="$(sed -n 's|^[[:space:]]*url = "github:Homebrew/brew/\([^"]*\)";.*|\1|p' "$here/../flake.nix")"
+assert_true set_brew_src_tag "$tmp/flake-real.nix" "$real_tag"
+assert_true cmp "$here/../flake.nix" "$tmp/flake-real.nix"
+assert_true set_brew_src_tag "$tmp/flake-real.nix" 99.0.0
+assert_eq "the real flake.nix: bumping touches one line" 1 "$(diff "$here/../flake.nix" "$tmp/flake-real.nix" | grep -c '^>')"
+
+# ---------------------------------------------------------------------------
 # Stubs for the external commands the orchestration helpers drive. Each stub
 # appends what it was asked to do to $CALLS, so a test can check exactly which
 # commands ran, in what order, and whether they went through sudo. The point
@@ -207,6 +284,7 @@ assert_eq "a log with only a failed download: none" "" \
 # ---------------------------------------------------------------------------
 stubs="$tmp/stubs"
 mkdir -p "$stubs"
+orig_path="$PATH"
 export CALLS="$tmp/calls.log"
 
 cat > "$stubs/sudo" <<'STUB'
@@ -255,18 +333,34 @@ esac
 STUB
 
 # `nix flake prefetch --json github:OWNER/REPO/REV` answers with the store path
-# $PREFETCH_ROOT/REPO when PREFETCH_ROOT is set. `nix flake update` replaces
-# ./flake.lock with $NIX_UPDATE_LOCK when that is set. `nix build --out-link
+# $PREFETCH_ROOT/REPO (or $PREFETCH_ROOT/REPO@REV, when that exists) when
+# PREFETCH_ROOT is set. `nix flake update` replaces ./flake.lock with
+# $NIX_UPDATE_LOCK when that is set; `nix flake update brew-src` instead
+# points the lock's brew-src at the release flake.nix names. `nix build --out-link
 # LINK` points LINK at $NIX_BUILD_RESULT (the built system) when that is set.
 cat > "$stubs/nix" <<'STUB'
 #!/bin/bash
 echo "nix $*" >> "$CALLS"
 if [ "${1:-} ${2:-} ${3:-}" = "flake prefetch --json" ] && [ -n "${PREFETCH_ROOT:-}" ]; then
   repo="${4#github:*/}"
-  printf '{"storePath":"%s"}\n' "$PREFETCH_ROOT/${repo%%/*}"
+  dir="$PREFETCH_ROOT/${repo%%/*}"
+  [ ! -d "$PREFETCH_ROOT/${repo/\//@}" ] || dir="$PREFETCH_ROOT/${repo/\//@}"
+  printf '{"storePath":"%s"}\n' "$dir"
 fi
-if [ "${1:-} ${2:-}" = "flake update" ] && [ -n "${NIX_UPDATE_LOCK:-}" ]; then
+relock_brew_src=false
+for arg in "$@"; do [ "$arg" != brew-src ] || relock_brew_src=true; done
+if [ "${1:-} ${2:-}" = "flake update" ] && [ "$relock_brew_src" = true ]; then
+  # `nix flake update brew-src`: the lock follows the url in flake.nix.
+  tag="$(sed -n 's|^[[:space:]]*url = "github:Homebrew/brew/\([^"]*\)";.*|\1|p' flake.nix)"
+  jq --arg t "$tag" '.nodes."brew-src".original.ref = $t' flake.lock > flake.lock.new
+  mv flake.lock.new flake.lock
+elif [ "${1:-} ${2:-}" = "flake update" ] && [ -n "${NIX_UPDATE_LOCK:-}" ]; then
   cp "$NIX_UPDATE_LOCK" flake.lock
+fi
+# NIX_BUILD_FAIL_TAG: building fails while flake.nix pins brew-src to that release.
+if [ "${1:-}" = build ] && [ -n "${NIX_BUILD_FAIL_TAG:-}" ] && grep -q "Homebrew/brew/$NIX_BUILD_FAIL_TAG\"" flake.nix 2>/dev/null; then
+  echo "error: builder for brew-patched failed" >&2
+  exit 1
 fi
 prev=""
 for arg in "$@"; do
@@ -656,6 +750,85 @@ assert_eq "brew-src cannot be fetched (offline): skips instead of blocking" 0 "$
 unset PREFETCH_ROOT
 
 # ---------------------------------------------------------------------------
+echo "brew_release_tags / newer_brew_release"
+# ---------------------------------------------------------------------------
+# git ls-remote, with this user's git config out of it (it rewrites
+# https://github.com/ to ssh, which asks the SSH agent for a public read).
+mkdir -p "$tmp/gitstub"
+cat > "$tmp/gitstub/git" <<'STUB'
+#!/bin/bash
+echo "git $* [config=${GIT_CONFIG_GLOBAL:-} prompt=${GIT_TERMINAL_PROMPT:-}]" >> "$CALLS"
+[ -z "${LS_REMOTE_FAIL:-}" ] || exit 128
+for t in ${LS_REMOTE_TAGS:-7.0.12 7.0.18 7.0.18-dev 4.5.0 latest}; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\trefs/tags/%s\n' "$t"; done
+STUB
+chmod +x "$tmp/gitstub/git"
+export STUB_PATH="$tmp/gitstub:$stubs:$orig_path"
+rc="$(in_stubs brew_release_tags)"
+assert_eq "only X.Y.Z release tags" $'7.0.12\n7.0.18\n4.5.0' "$(cat "$tmp/out")"
+assert_contains "asked of Homebrew/brew, tags only" "git ls-remote --tags --refs https://github.com/Homebrew/brew" "$(cat "$CALLS")"
+assert_contains "without the user's git config (no ssh rewrite) and without prompting" "[config=/dev/null prompt=0]" "$(cat "$CALLS")"
+export LS_REMOTE_FAIL=1
+rc="$(in_stubs brew_release_tags)"
+unset LS_REMOTE_FAIL STUB_PATH
+assert_eq "offline: no tags, and no failure" "0:" "$rc:$(cat "$tmp/out")"
+
+# nix-homebrew vendors the 7.0.x tail; 7.1.0 is a release with a different one.
+export PREFETCH_ROOT="$tmp/prefetch2"
+mkdir -p "$PREFETCH_ROOT/nix-homebrew/modules" "$PREFETCH_ROOT/brew@7.0.11/bin" "$PREFETCH_ROOT/brew@7.0.13/bin" \
+  "$PREFETCH_ROOT/brew@7.0.18/bin" "$PREFETCH_ROOT/brew@7.1.0/bin" "$tmp/tagsrepo"
+cp "$tmp/brew.tail.sh" "$PREFETCH_ROOT/nix-homebrew/modules/brew.tail.sh"
+cp "$tmp/bin-brew-7" "$PREFETCH_ROOT/brew@7.0.11/bin/brew"
+cp "$tmp/bin-brew-7" "$PREFETCH_ROOT/brew@7.0.13/bin/brew"
+cp "$tmp/bin-brew-7" "$PREFETCH_ROOT/brew@7.0.18/bin/brew"
+cp "$tmp/bin-brew-6" "$PREFETCH_ROOT/brew@7.1.0/bin/brew"
+cat > "$tmp/tagsrepo/flake.lock" <<'JSON'
+{"nodes":{"nix-homebrew":{"locked":{"type":"github","owner":"zhaofengli","repo":"nix-homebrew","rev":"52bc87da3f30c2261a6d1cfef3c892097b53daeb"}}}}
+JSON
+saved_repo_root="$REPO_ROOT"
+# shellcheck disable=SC2034  # read by the sourced ./macsetup functions
+REPO_ROOT="$tmp/tagsrepo"
+export STUB_PATH="$tmp/gitstub:$stubs:$orig_path"
+release_tags() { export LS_REMOTE_TAGS="$*"; }
+
+release_tags 7.0.10 7.0.11 7.0.13 7.0.18 4.5.0
+rc="$(in_stubs newer_brew_release 7.0.12)"
+assert_eq "the newest release after the pin with nix-homebrew's bin/brew tail" "0:7.0.18" "$rc:$(cat "$tmp/out")"
+assert_eq "the first one checked is the one taken (newest first)" 1 "$(grep -c '^nix flake prefetch --json github:Homebrew/brew/' "$CALLS")"
+
+release_tags 7.0.11 7.0.13 7.1.0 4.5.0
+rc="$(in_stubs newer_brew_release 7.0.12)"
+assert_eq "a newer release with a different bin/brew tail is skipped for the next one" "0:7.0.13" "$rc:$(cat "$tmp/out")"
+assert_eq "...after looking at both" 2 "$(grep -c '^nix flake prefetch --json github:Homebrew/brew/' "$CALLS")"
+
+# shellcheck disable=SC2034  # read by the sourced ./macsetup functions
+BREW_BUMP_CANDIDATES=1
+rc="$(in_stubs newer_brew_release 7.0.12)"
+# shellcheck disable=SC2034
+BREW_BUMP_CANDIDATES=6
+assert_eq "only BREW_BUMP_CANDIDATES releases are looked at" "1:" "$rc:$(cat "$tmp/out")"
+
+release_tags 7.0.11 7.0.12
+rc="$(in_stubs newer_brew_release 7.0.12)"
+assert_eq "nothing newer than the pin: none" "1:" "$rc:$(cat "$tmp/out")"
+
+release_tags 7.0.19 7.0.13
+rc="$(in_stubs newer_brew_release 7.0.12)"
+assert_eq "a release that cannot be fetched is passed over" "0:7.0.13" "$rc:$(cat "$tmp/out")"
+
+export LS_REMOTE_FAIL=1
+rc="$(in_stubs newer_brew_release 7.0.12)"
+unset LS_REMOTE_FAIL
+assert_eq "no tags (offline): none" "1:" "$rc:$(cat "$tmp/out")"
+
+rm -rf "$PREFETCH_ROOT/nix-homebrew"
+release_tags 7.0.13
+rc="$(in_stubs newer_brew_release 7.0.12)"
+assert_eq "nix-homebrew cannot be fetched: none (nothing can be compared)" "1:" "$rc:$(cat "$tmp/out")"
+unset PREFETCH_ROOT STUB_PATH LS_REMOTE_TAGS
+# shellcheck disable=SC2034
+REPO_ROOT="$saved_repo_root"
+
+# ---------------------------------------------------------------------------
 echo "brewfile_names"
 # ---------------------------------------------------------------------------
 cat > "$tmp/hbfile" <<'TXT'
@@ -709,6 +882,27 @@ case " $* " in
     exit 1
     ;;
 esac
+# Like brew, stop at the first package in the arguments that cannot be loaded:
+# FAKE_BREW_MISSING is one the taps no longer have, FAKE_BREW_BAD_NAME one whose
+# definition brew cannot parse (FAKE_BREW_BAD_ERR).
+for a in "$@"; do
+  if [ "$a" = "${FAKE_BREW_MISSING:-}" ]; then
+    case " $* " in
+      *" --cask "*) echo "Error: Cask '$a' is unavailable: No Cask with this name exists." >&2 ;;
+      *)            echo "Error: No available formula with the name \"$a\"." >&2 ;;
+    esac
+    exit 1
+  fi
+  if [ "$a" = "${FAKE_BREW_BAD_NAME:-}" ]; then
+    echo "$FAKE_BREW_BAD_ERR" >&2
+    exit 1
+  fi
+done
+# FAKE_BREW_NEEDS: this brew only reads the packages once the lock pins brew-src to that release.
+if [ -n "${FAKE_BREW_NEEDS:-}" ] && [ "$(jq -r '.nodes."brew-src".original.ref' "$FAKE_BREW_LOCK")" != "$FAKE_BREW_NEEDS" ]; then
+  echo "$FAKE_BREW_ERR" >&2
+  exit 1
+fi
 echo '{"formulae":[],"casks":[]}'
 WRAPPER
 chmod +x "$hb/brew-wrapper"
@@ -805,6 +999,31 @@ assert_eq "a package missing from the taps is not a too-old brew: warns, does no
 assert_contains "but says it could not check" "could not finish the Homebrew check" "$(cat "$tmp/err")"
 assert_contains "and shows brew's words" "Cask 'ledger-wallet' is unavailable" "$(cat "$tmp/err")"
 
+# brew stops at the first package it cannot load, so a package the taps dropped
+# (azure-cli, tflint on 2026-12-02) must not hide the ones after it.
+export FAKE_BREW_MISSING=ripgrep
+rc="$(in_stubs preflight)"
+unset FAKE_BREW_MISSING
+assert_eq "a formula the taps dropped: set aside, the rest still read, and the check passes" 0 "$rc"
+assert_eq "...the formulae are read again without it" \
+  $'args=info --json=v2 --formula jq ripgrep ariga/tap/atlas\nargs=info --json=v2 --formula jq ariga/tap/atlas' \
+  "$(grep '^scratch-brew' "$CALLS" | grep -e '--formula' | sed 's/.* args=/args=/')"
+assert_contains "...and it says which one the taps no longer have" \
+  "reads the Brewfile's packages (3 formulae, 3 casks), except those the taps no longer have: ripgrep." "$(cat "$tmp/out")"
+
+export FAKE_BREW_MISSING=ripgrep FAKE_BREW_BAD_NAME=ariga/tap/atlas FAKE_BREW_BAD_ERR="Error: ariga/tap/atlas: undefined method 'manifest_sha256' for an instance of BottleSpecification"
+rc="$(in_stubs preflight)"
+unset FAKE_BREW_MISSING FAKE_BREW_BAD_NAME FAKE_BREW_BAD_ERR
+remove_kept_dirs
+assert_eq "a definition brew cannot parse AFTER a dropped package is still found" 1 "$rc"
+assert_contains "...and reported" "undefined method 'manifest_sha256'" "$(cat "$tmp/err")"
+
+export FAKE_BREW_MISSING=ledger-wallet
+rc="$(in_stubs preflight)"
+unset FAKE_BREW_MISSING
+assert_eq "a cask the taps dropped is set aside too" 0 "$rc"
+assert_contains "...and named" "except those the taps no longer have: ledger-wallet." "$(cat "$tmp/out")"
+
 rc="$(in_stubs preflight "$tmp/nobrewsys")"
 assert_eq "a configuration without Homebrew: nothing to check" "" "$(cat "$CALLS")$(cat "$tmp/err")"
 assert_eq "...and it succeeds" 0 "$rc"
@@ -866,6 +1085,7 @@ assert_eq "rebuild: succeeds" 0 "$rc"
 mkdir -p "$tmp/uprepo"
 echo '{"nodes":{"nixpkgs":{"locked":{"rev":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}' > "$tmp/uprepo/lock.old"
 echo '{"nodes":{"nixpkgs":{"locked":{"rev":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}' > "$tmp/uprepo/lock.new"
+echo '{ outputs = _: { }; }' > "$tmp/uprepo/flake.nix"
 # shellcheck disable=SC2034
 REPO_ROOT="$tmp/uprepo"
 export NIX_UPDATE_LOCK="$tmp/uprepo/lock.new"
@@ -892,6 +1112,134 @@ assert_eq "update: when brew can read everything, the check comes after the buil
 assert_eq "update: the new pins stay" "$(cat "$tmp/uprepo/lock.new")" "$(cat "$tmp/uprepo/flake.lock")"
 assert_eq "update: succeeds" 0 "$rc"
 unset NIX_BUILD_RESULT NIX_UPDATE_LOCK
+
+# ---------------------------------------------------------------------------
+echo "update: the taps outran the pinned Homebrew (brew-src bump)"
+# ---------------------------------------------------------------------------
+# 2026-12-02: homebrew-core's ansible needed `manifest_sha256`, which brew
+# 7.0.12 lacks. The fifth time: update now pins a newer release itself, builds
+# with it and lets that brew read the Brewfile, or puts everything back.
+MANIFEST_ERROR="Error: homebrew/core/ansible: undefined method 'manifest_sha256' for an instance of BottleSpecification"
+mkdir -p "$tmp/bumprepo" "$tmp/prefetch3/nix-homebrew/modules" "$tmp/prefetch3/brew/bin" \
+  "$tmp/prefetch3/brew@7.0.13/bin" "$tmp/prefetch3/brew@7.0.18/bin"
+cp "$tmp/brew.tail.sh" "$tmp/prefetch3/nix-homebrew/modules/brew.tail.sh"
+for d in brew brew@7.0.13 brew@7.0.18; do cp "$tmp/bin-brew-7" "$tmp/prefetch3/$d/bin/brew"; done
+bump_lock() {  # NIXPKGS_REV -- a flake.lock as before/after `nix flake update`
+  cat <<JSON
+{"nodes":{"nixpkgs":{"locked":{"rev":"$1"}},
+          "brew-src":{"locked":{"type":"github","owner":"Homebrew","repo":"brew","rev":"8f10429b56be28a25032b87463fffc95e556b5bc"},
+                      "original":{"type":"github","owner":"Homebrew","repo":"brew","ref":"7.0.12"}},
+          "nix-homebrew":{"locked":{"type":"github","owner":"zhaofengli","repo":"nix-homebrew","rev":"52bc87da3f30c2261a6d1cfef3c892097b53daeb"}}}}
+JSON
+}
+bump_lock aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa > "$tmp/bumprepo/lock.old"
+bump_lock bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$tmp/bumprepo/lock.new"
+cp "$tmp/flake-brew.nix" "$tmp/bumprepo/flake.nix.orig"
+reset_bumprepo() { cp "$tmp/bumprepo/lock.old" "$tmp/bumprepo/flake.lock"; cp "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix"; }
+# shellcheck disable=SC2034  # read by the sourced ./macsetup functions
+REPO_ROOT="$tmp/bumprepo"
+export PREFETCH_ROOT="$tmp/prefetch3" NIX_BUILD_RESULT="$tmp/hbsys" NIX_UPDATE_LOCK="$tmp/bumprepo/lock.new"
+export STUB_PATH="$tmp/gitstub:$stubs:$orig_path" LS_REMOTE_TAGS="4.5.0 7.0.12 7.0.13 7.0.18"
+export FAKE_BREW_ERR="$MANIFEST_ERROR" FAKE_BREW_LOCK="$tmp/bumprepo/flake.lock"
+
+# Fails on 7.0.12, reads fine once the lock pins 7.0.18.
+export FAKE_BREW_NEEDS=7.0.18
+reset_bumprepo
+outdated_state
+rc="$(in_stubs update_traced)"
+assert_eq "bump: succeeds" 0 "$rc"
+assert_eq "bump: flake.nix pins the newest release; only that line changed" \
+  '<       url = "github:Homebrew/brew/7.0.12";'$'\n''>       url = "github:Homebrew/brew/7.0.18";' \
+  "$(diff "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix" | grep '^[<>]')"
+assert_eq "bump: the lock holds the new pins AND the new brew-src" \
+  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 7.0.18" \
+  "$(jq -r '"\(.nodes.nixpkgs.locked.rev) \(.nodes."brew-src".original.ref)"' "$tmp/bumprepo/flake.lock")"
+assert_eq "bump: build, check, relock brew-src only, build again, check again, and only then activate" \
+  "build check relock build check switch" \
+  "$(awk '
+      /^nix build --out-link/              { ev = "build" }
+      /^scratch-brew/                      { ev = "check" }
+      /^nix flake update .*brew-src/       { ev = "relock" }
+      /^darwin-rebuild/                    { ev = "switch" }
+      ev != "" && ev != last               { out = out (out == "" ? "" : " ") ev; last = ev }
+      { ev = "" }
+      END { print out }
+    ' "$CALLS")"
+assert_eq "bump: built twice (before and after the bump)" 2 "$(grep -c '^nix build --out-link' "$CALLS")"
+assert_eq "bump: nothing was relocked but brew-src" 1 "$(grep -c '^nix flake update .*brew-src' "$CALLS")"
+assert_contains "bump: says what it is doing" "Looking for a Homebrew/brew release newer than 7.0.12" "$(cat "$tmp/out")"
+assert_contains "bump: and what it chose" "Pinning brew-src to Homebrew/brew/7.0.18 in flake.nix (was 7.0.12)" "$(cat "$tmp/out")"
+assert_contains "bump: and that the second check passed" "the new brew reads all of the Brewfile's packages" "$(cat "$tmp/out")"
+assert_contains "bump: says flake.nix changed, since lock updates get committed by hand" \
+  "commit flake.nix together with flake.lock" "$(cat "$tmp/out")"
+assert_contains "bump: names the cause the first time" "Cause: Homebrew/brew/7.0.12 (brew-src in flake.nix) is older than the taps it reads" "$(cat "$tmp/err")"
+assert_eq "bump: no 'fix it yourself' advice when it fixed it itself" 0 "$(grep -c 'Fix: ' "$tmp/err" || true)"
+assert_eq "bump: ends well" "==> Update complete." "$(tail -n1 "$tmp/out")"
+
+# --build-only: nothing is activated, but the pins (both files) stay.
+reset_bumprepo
+rc="$(in_stubs update_traced --build-only)"
+assert_eq "bump, --build-only: succeeds" 0 "$rc"
+assert_eq "bump, --build-only: the bump stays" 7.0.18 "$(jq -r '.nodes."brew-src".original.ref' "$tmp/bumprepo/flake.lock")"
+assert_contains "bump, --build-only: and says flake.nix changed" "commit flake.nix together with flake.lock" "$(cat "$tmp/out")"
+assert_eq "bump, --build-only: nothing activated" "" "$(grep -E '^(darwin-rebuild|sudo script)' "$CALLS" || true)"
+
+# The newest release does not help either: everything goes back, byte for byte.
+export FAKE_BREW_NEEDS=9.9.9
+reset_bumprepo
+rc="$(in_stubs update_traced)"
+remove_kept_dirs
+assert_eq "bump that does not help: stops" 1 "$rc"
+assert_true cmp "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix"
+assert_true cmp "$tmp/bumprepo/lock.old" "$tmp/bumprepo/flake.lock"
+assert_contains "bump that does not help: says so" "Homebrew/brew/7.0.18, the newest release nix-homebrew can vendor, cannot read them either" "$(cat "$tmp/err")"
+assert_contains "bump that does not help: flake.nix is restored too" "flake.nix restored too" "$(cat "$tmp/err")"
+assert_contains "bump that does not help: and so is the lock" "flake.lock restored to the previous pins" "$(cat "$tmp/err")"
+assert_eq "bump that does not help: nothing activated, upgraded or updated" "" \
+  "$(grep -E '^(darwin-rebuild|sudo script|mas |brew )' "$CALLS" || true)"
+
+# The newer Homebrew does not build into this configuration.
+export FAKE_BREW_NEEDS=7.0.18 NIX_BUILD_FAIL_TAG=7.0.18
+reset_bumprepo
+rc="$(in_stubs update_traced)"
+unset NIX_BUILD_FAIL_TAG
+remove_kept_dirs
+assert_eq "bump that does not build: stops" 1 "$rc"
+assert_true cmp "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix"
+assert_true cmp "$tmp/bumprepo/lock.old" "$tmp/bumprepo/flake.lock"
+assert_contains "bump that does not build: says so" "do not build with Homebrew/brew/7.0.18" "$(cat "$tmp/err")"
+assert_eq "bump that does not build: nothing activated" "" "$(grep -E '^(darwin-rebuild|sudo script|mas |brew )' "$CALLS" || true)"
+
+# No release newer than the pin has nix-homebrew's bin/brew tail (or none exists).
+export LS_REMOTE_TAGS="4.5.0 7.0.11 7.0.12"
+reset_bumprepo
+rc="$(in_stubs update_traced)"
+remove_kept_dirs
+assert_eq "nothing to bump to: stops" 1 "$rc"
+assert_true cmp "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix"
+assert_true cmp "$tmp/bumprepo/lock.old" "$tmp/bumprepo/flake.lock"
+assert_contains "nothing to bump to: says so" "There is no newer Homebrew/brew release to pin" "$(cat "$tmp/err")"
+assert_contains "nothing to bump to: and what to do instead" "update the other inputs only: macsetup update nixpkgs home-manager nix-darwin" "$(cat "$tmp/err")"
+assert_eq "nothing to bump to: brew-src was never relocked" 0 "$(grep -c '^nix flake update .*brew-src' "$CALLS" || true)"
+
+# A pin that is not a release tag cannot be bumped by macsetup.
+export LS_REMOTE_TAGS="4.5.0 7.0.12 7.0.13 7.0.18"
+reset_bumprepo
+jq 'del(.nodes."brew-src".original.ref) | .nodes."brew-src".original.rev = "8f10429b56be28a25032b87463fffc95e556b5bc"' \
+  "$tmp/bumprepo/lock.new" > "$tmp/bumprepo/lock.new-rev"
+jq 'del(.nodes."brew-src".original.ref) | .nodes."brew-src".original.rev = "8f10429b56be28a25032b87463fffc95e556b5bc"' \
+  "$tmp/bumprepo/lock.old" > "$tmp/bumprepo/flake.lock"
+cp "$tmp/bumprepo/flake.lock" "$tmp/bumprepo/lock.old-rev"
+export NIX_UPDATE_LOCK="$tmp/bumprepo/lock.new-rev"
+rc="$(in_stubs update_traced)"
+remove_kept_dirs
+assert_eq "pin is a revision, not a release: stops" 1 "$rc"
+assert_contains "pin is a revision: says macsetup cannot pick" "not pinned to a release tag" "$(cat "$tmp/err")"
+assert_contains "pin is a revision: gives the manual fix" "Fix: pin brew-src to the latest Homebrew/brew release, then run: macsetup update" "$(cat "$tmp/err")"
+assert_true cmp "$tmp/bumprepo/lock.old-rev" "$tmp/bumprepo/flake.lock"
+assert_true cmp "$tmp/bumprepo/flake.nix.orig" "$tmp/bumprepo/flake.nix"
+
+unset PREFETCH_ROOT NIX_BUILD_RESULT NIX_UPDATE_LOCK STUB_PATH LS_REMOTE_TAGS FAKE_BREW_ERR FAKE_BREW_LOCK FAKE_BREW_NEEDS
 
 # ---------------------------------------------------------------------------
 echo
