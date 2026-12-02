@@ -123,7 +123,9 @@
       # -- Cloud & Infrastructure --
       "ansible"                   # Configuration management / automation
       "awscli"                    # AWS CLI v2
-      "azure-cli"                 # Azure CLI
+      # azure-cli, tflint -> nixpkgs (modules/home/packages.nix): homebrew-core dropped
+      #   both (azure-cli is a cask now, tflint is in no tap), so a fresh Mac could not
+      #   install them from here
       "googleworkspace-cli"       # CLI for Drive, Gmail, Calendar, Sheets, Docs, Chat, Admin
 
       "kubelogin"                 # Azure K8s credential plugin
@@ -133,7 +135,6 @@
       # "terraform" -- not in homebrew-core (hashicorp/tap only); tfversion (Tap Packages) manages it, and a brew copy shadows ~/.tfversion/bin in interactive shells
       "terraform-docs"            # Terraform documentation generator
       "terraform-mcp-server"      # MCP server for Terraform
-      "tflint"                    # Terraform linter
 
       # -- Kubernetes --
       "cilium-cli"                # Cilium CNI CLI

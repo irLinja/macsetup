@@ -17,6 +17,12 @@
     # terminal-notifier -> Homebrew (modules/darwin/homebrew.nix): cctools ld
     #   SIGTRAP linking it from source on the current nixpkgs pin
 
+    # -- Cloud & Infrastructure --
+    azure-cli         # Azure CLI (az). Not the Homebrew cask: it needs python@3.14 from brew, and
+                      #   with the old formula's `az` link still there brew skips linking the
+                      #   cask's, then removes the formula -- no `az` on PATH
+    tflint            # Terraform linter (in no Homebrew tap any more)
+
     # -- Version Control --
     gh                # GitHub CLI
     pre-commit        # Git hook framework
