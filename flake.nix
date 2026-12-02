@@ -36,6 +36,17 @@
     # second positional argument: `Cask 'kotlin-lsp' definition is invalid:
     # invalid 'zap' stanza: wrong number of arguments (given 2, expected 1)`
     # and activation aborted. 7.0.10 -> 7.0.12.
+    # 2026-12-02: homebrew-core's ansible (and ~40 more) began using
+    # `manifest_sha256` on BottleSpecification, which 7.0.12 lacks:
+    # `undefined method 'manifest_sha256' for an instance of BottleSpecification`.
+    # 7.0.12 -> 7.0.18.
+    #
+    # `macsetup update` makes this bump itself when its Homebrew check fails on
+    # such an error: it rewrites the `url` line below to the newest release
+    # whose bin/brew tail nix-homebrew can vendor, relocks brew-src, rebuilds,
+    # and puts flake.nix and flake.lock back if the new release does not help.
+    # After a bump, commit flake.nix together with flake.lock. Keep the url
+    # line below in the form `url = "github:Homebrew/brew/X.Y.Z";`, exactly one.
     #
     # nix-homebrew also copies the tail of its own release's bin/brew into the
     # wrapper it generates, so this release must have the same tail or every
@@ -44,7 +55,7 @@
     # no longer exported -- KeyError). A newer tag with an unchanged bin/brew
     # is fine; `macsetup doctor`, `update` and `rebuild` compare the tails.
     brew-src = {
-      url = "github:Homebrew/brew/7.0.12";
+      url = "github:Homebrew/brew/7.0.18";
       flake = false;
     };
 
