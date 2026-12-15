@@ -14,7 +14,7 @@ in
     show-recents = true;
     persistent-apps = [
       "/System/Applications/Messages.app"
-      "/Applications/Arc.app"
+      "/Applications/Dia.app"
       "/System/Applications/Mail.app"
       "/Applications/Telegram.app"
       "/Applications/Notion.app"

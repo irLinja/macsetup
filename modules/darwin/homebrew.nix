@@ -91,7 +91,7 @@
       "yubico-authenticator"        # YubiKey Authenticator
 
       # -- Internet --
-      "arc"                         # Arc browser
+      "thebrowsercompany-dia"       # Dia browser (replaces Arc, discontinued: cask disabled 2026-12-22)
 
       # -- Utilities --
       "ledger-wallet"               # Ledger hardware wallet manager

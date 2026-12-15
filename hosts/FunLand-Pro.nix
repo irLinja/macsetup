@@ -54,7 +54,7 @@
 
   # Override Dock apps for this machine:
   # system.defaults.dock.persistent-apps = [
-  #   "/Applications/Arc.app"
+  #   "/Applications/Dia.app"
   #   "/Applications/Ghostty.app"
   # ];
 }
