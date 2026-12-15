@@ -172,6 +172,10 @@
       # -- macOS --
       "terminal-notifier"         # macOS notification CLI -- on brew (bottled), not nixpkgs: cctools ld SIGTRAPs linking it from source on the current nixpkgs pin
 
+      # -- Reverse Engineering --
+      "apktool"                   # Decode and rebuild Android APK resources
+      "jadx"                      # Dex to Java decompiler (CLI and GUI)
+
       # -- Security --
       "age"                       # Simple, modern file encryption (age, age-keygen)
 
