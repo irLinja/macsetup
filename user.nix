@@ -22,6 +22,6 @@
 
   # Feature toggles
   features = {
-    onePassword = true;
+    "1password" = true;
   };
 }
