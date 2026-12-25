@@ -43,6 +43,7 @@
       "ariga/homebrew-tap" = inputs.homebrew-ariga;
       "fluxcd/homebrew-tap" = inputs.homebrew-fluxcd;
       "cloudflare/homebrew-cloudflare" = inputs.homebrew-cloudflare;
+      "bitxeno/homebrew-tap" = inputs.homebrew-bitxeno;
     };
   };
 

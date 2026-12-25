@@ -92,6 +92,10 @@
       url = "github:cloudflare/homebrew-cloudflare";
       flake = false;
     };
+    homebrew-bitxeno = {
+      url = "github:bitxeno/homebrew-tap";
+      flake = false;
+    };
 
     # mac-app-util.url = "github:hraban/mac-app-util";
 

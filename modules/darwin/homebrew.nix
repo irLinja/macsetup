@@ -94,6 +94,7 @@
       "thebrowsercompany-dia"       # Dia browser (replaces Arc, discontinued: cask disabled 2026-12-22)
 
       # -- Utilities --
+      "bitxeno/tap/atvloadly"       # Sideload tvOS apps onto Apple TV -- ad-hoc signed, not notarized: the cask strips quarantine itself, so Gatekeeper never checks it
       "ledger-wallet"               # Ledger hardware wallet manager
       "monitorcontrol"              # Monitor brightness/volume control
       "thaw"                        # Menu bar manager
