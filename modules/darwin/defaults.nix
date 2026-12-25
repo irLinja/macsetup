@@ -139,6 +139,8 @@ in
     # so Gatekeeper blocks bin/intellij-server on first launch ("could not
     # verify ... free of malware") whenever Homebrew re-adds the quarantine
     # bit on (re)install or upgrade. Strip it from the whole versioned tree.
+    # This covers installs; upgrades run after activation, so ./macsetup does
+    # the same again after them (unquarantine_kotlin_lsp).
     if [[ -d /opt/homebrew/Caskroom/kotlin-lsp ]]; then
       xattr -dr com.apple.quarantine /opt/homebrew/Caskroom/kotlin-lsp 2>/dev/null || true
     fi

@@ -701,6 +701,25 @@ assert_eq "a partial Homebrew upgrade does not read as a clean one" \
   "$(cat "$tmp/err")"
 
 # ---------------------------------------------------------------------------
+echo "unquarantine_kotlin_lsp"
+# Real files and the real xattr, in a throwaway Homebrew prefix.
+real_brew_bin="$HOMEBREW_BIN"
+HOMEBREW_BIN="$tmp/qprefix/bin/brew"
+assert_eq "kotlin-lsp not installed: nothing to do" 0 "$(in_stubs unquarantine_kotlin_lsp)"
+assert_eq "kotlin-lsp not installed: silent" "" "$(cat "$tmp/err")"
+mkdir -p "$tmp/qprefix/Caskroom/kotlin-lsp/1.0/bin" "$tmp/qprefix/Caskroom/other"
+for f in kotlin-lsp/1.0/bin/intellij-server other/app; do
+  : > "$tmp/qprefix/Caskroom/$f"
+  xattr -w com.apple.quarantine "0181;0;;" "$tmp/qprefix/Caskroom/$f"
+done
+assert_eq "succeeds" 0 "$(in_stubs unquarantine_kotlin_lsp)"
+assert_false xattr -p com.apple.quarantine "$tmp/qprefix/Caskroom/kotlin-lsp/1.0/bin/intellij-server"
+assert_true xattr -p com.apple.quarantine "$tmp/qprefix/Caskroom/other/app"
+assert_contains "runs after the Homebrew upgrades, which set the flag again" \
+  $'homebrew_upgrade;\n    unquarantine_kotlin_lsp' "$(declare -f finish_switch)"
+HOMEBREW_BIN="$real_brew_bin"
+
+# ---------------------------------------------------------------------------
 echo "appstore_upgrade"
 # ---------------------------------------------------------------------------
 export MAS_OUTDATED="937984704  Amphetamine  (5.3.2 -> 5.3.3)"

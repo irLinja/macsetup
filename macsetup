@@ -945,14 +945,29 @@ homebrew_upgrade() {
   return 0
 }
 
+# unquarantine_kotlin_lsp -- let the Kotlin language server start after a cask
+# upgrade. JetBrains signs it but does not notarize bin/intellij-server, so
+# Gatekeeper blocks it while Homebrew's quarantine flag is set. Activation
+# (modules/darwin/defaults.nix) clears the flag too, but homebrew_upgrade runs
+# later and every upgrade sets it again. The files are the user's: no sudo.
+unquarantine_kotlin_lsp() {
+  local dir
+  dir="$(dirname "$(dirname "$HOMEBREW_BIN")")/Caskroom/kotlin-lsp"
+  [ -d "$dir" ] || return 0
+  xattr -dr com.apple.quarantine "$dir" 2>/dev/null \
+    || warn "Could not clear the quarantine flag on kotlin-lsp; macOS may block it. Retry with: xattr -dr com.apple.quarantine $dir"
+}
+
 # finish_switch -- everything after a successful activation, in the only order
 # that keeps it to one approval: what needs macsetup's approval first, then
-# revoke it, then Homebrew, which revokes approvals itself.
+# revoke it, then Homebrew, which revokes approvals itself. Last, what a
+# Homebrew upgrade undoes.
 finish_switch() {
   appstore_upgrade
   gc
   sudo_stop
   homebrew_upgrade
+  unquarantine_kotlin_lsp
 }
 
 # brew_bump_note -- after an update that bumped brew-src, say that flake.nix
