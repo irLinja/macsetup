@@ -92,6 +92,7 @@
 
       # -- Internet --
       "thebrowsercompany-dia"       # Dia browser (replaces Arc, discontinued: cask disabled 2026-12-22)
+      "google-chrome"               # Google Chrome browser
 
       # -- Utilities --
       "bitxeno/tap/atvloadly"       # Sideload tvOS apps onto Apple TV -- ad-hoc signed, not notarized: the cask strips quarantine itself, so Gatekeeper never checks it
@@ -183,6 +184,7 @@
       # -- Linting & Code Generation --
       "actionlint"                # GitHub Actions workflow linter
       "golangci-lint"             # Go linter aggregator
+      "ktlint"                    # Kotlin linter and formatter
       "shellcheck"                # Shell script linter
       "sqlc"                      # Generate type-safe code from SQL
       "yamllint"                  # YAML linter
