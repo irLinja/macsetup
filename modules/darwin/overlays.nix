@@ -26,6 +26,18 @@
         preCheck = "";
         dontUsePytestCheck = true;
       });
+
+      # nixpkgs made Node 26 the default (2026-12); under it Electron's packager
+      # stops at "Finalizing package" with exit 0 and no .app, so ytmdesktop
+      # 2.0.12 fails in installPhase (`cp: missing destination file operand`).
+      # Node 24 builds it. yarn needs the override too: `yarn run` starts the
+      # packager with yarn's own node, so changing `nodejs` alone still fails.
+      # Remove once stock ytmdesktop builds again (check it when nixpkgs moves
+      # past 2.0.12); until then it compiles locally whenever its inputs change.
+      ytmdesktop = prev.ytmdesktop.override {
+        nodejs = final.nodejs_24;
+        yarn-berry_4 = final.yarn-berry_4.override { nodejs = final.nodejs_24; };
+      };
     })
   ];
 }
